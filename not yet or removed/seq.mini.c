@@ -145,7 +145,7 @@
  *     Haps of `{ }` are cut at every cycle boundary (with or without `%`), as in Strudel.
  *     Each `,` part of a top-level `{ }` is a layer, with its own layer number and rests, like a top-level
  *     stack. As for `[ ]`, this is the case when the whole pattern is the `{ }` (also inside `[ ]`, `%`
- *     included) and no op is written after it; a nested `{ }` follows the rule for nested stacks.
+ *     included), with or without ops after it (not `..`); a nested `{ }` follows the rule for nested stacks.
  *     A part of a top-level `{ }` that throws is silent there and its layer reports rests (when the throw is in
  *     part of a cycle only, the rests are worked out '%' segment by segment).
  *
@@ -160,7 +160,7 @@
  * Outlets:   left: onset value (float, symbol, or a list for `:`);  second: whole duration in
  *            milliseconds (float), sent just before the value.
  *            A rest sends its length as a NEGATIVE float on the second outlet (ms), when it starts.
- *            Each comma layer of the top stack or top `{ }` has its own rests (nested stacks count as one layer);
+ *            Each comma layer of the top stack or top `{ }` has its own rests, also with ops after it (`[a,b]*2`; nested stacks count as one layer);
  *            consecutive rests are one value, split at cycle boundaries.
  *            Third outlet: onset of each note or rest, in cycles, as list [layer, float, fraction symbol, duration in cycles, duration fraction symbol].
  *            A rest is negative in both durations.
@@ -2403,7 +2403,22 @@ static void rests_push(t_rests *r, t_rat b, t_rat e, int layer){
 // add the rests of one layer that start inside [w.b, w.e). The whole cycle is queried, so that
 // the full length of a rest is known at the moment it starts. Only notes that are really sent
 // (their onset is here) count as sound. *until: where the notes of earlier cycles stop ringing.
-static void layer_rests(const t_pat *p, t_span w, t_rests *out, t_rat *until, int layer){
+// The stack whose ',' parts are the layers: the root, or what the ops after it act on ([a,b]*2, {a,b}?).
+// NULL = one layer. '..' is not looked through: its notes are all on layer 0.
+static const t_pat *top_stack(const t_pat *p){
+    switch(p->kind){
+    case PAT_STACK: return p;
+    case PAT_FAST: case PAT_REPCYC: return top_stack(p->u.fast.kid);
+    case PAT_DEGRADE: return top_stack(p->u.deg.kid);
+    case PAT_TAIL: return top_stack(p->u.tail.kid);
+    case PAT_EUCLID: return top_stack(p->u.euc.kid);
+    case PAT_EUCLIDP: return top_stack(p->u.eup.kid);
+    case PAT_INNER: return top_stack(p->u.inner.kid);
+    default: return NULL;
+    }
+}
+// only >= 0: p holds all the layers, and the rests are those of the haps of layer 'only'
+static void layer_rests(const t_pat *p, t_span w, t_rests *out, t_rat *until, int layer, int only){
     t_haps h = {0};
     for(int64_t c = rat_floor(w.b); rat_cmp(rat_int(c), w.e) < 0; c++){
         t_span cyc = { rat_int(c), rat_int(c + 1) };
@@ -2417,6 +2432,7 @@ static void layer_rests(const t_pat *p, t_span w, t_rests *out, t_rat *until, in
         for(int i = 0; i <= h.n; i++){
             t_rat b = cyc.e, e = cyc.e;                // i == h.n: the end of the cycle
             if(i < h.n){
+                if(only >= 0 && h.v[i].layer != only) continue;
                 if(!h.v[i].has_whole || rat_cmp(h.v[i].part.b, h.v[i].whole.b) != 0) continue;   /* onsets only */
                 b = h.v[i].whole.b;
                 e = h.v[i].whole.e;
@@ -2484,13 +2500,15 @@ static void seqmini_segment(t_seqmini *x, t_rat end){
     }
     if(x->x_haps.n) qsort(x->x_haps.v, x->x_haps.n, sizeof(t_hap), hap_cmp);
     t_rests rests = {0};                               // local: an outlet may call back into us
-    int stack = x->x_root->kind == PAT_STACK, layers = stack ? x->x_root->u.stack.n : 1;
+    const t_pat *top = top_stack(x->x_root);
+    int stack = x->x_root->kind == PAT_STACK, layers = top ? top->u.stack.n : 1;
     if(!x->x_until){
         x->x_until = (t_rat *)malloc(sizeof(t_rat) * (layers + 1));
         for(int i = 0; i < layers; i++) x->x_until[i] = rat_int(0);
     }
     for(int i = 0; i < layers; i++)
-        layer_rests(stack ? x->x_root->u.stack.kid[i] : x->x_root, w, &rests, &x->x_until[i], i);
+        layer_rests(stack ? x->x_root->u.stack.kid[i] : x->x_root, w, &rests, &x->x_until[i], i,
+                    !stack && top ? i : -1);
     if(rests.n) qsort(rests.v, rests.n, sizeof(t_rest), rest_cmp);
     x->x_prev = end;       // before any output: a pause or set sent from an outlet keeps its position
     int r = 0;
